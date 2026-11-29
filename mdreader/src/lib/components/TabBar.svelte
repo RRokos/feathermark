@@ -1,13 +1,18 @@
 <script lang="ts">
+  import { createEventDispatcher } from 'svelte';
   import { tabs, activeTabId, setActiveTab, removeTab } from '$lib/stores/tabs.js';
+  const dispatch = createEventDispatcher<{ select: void }>();
 
   function handleClick(tabId: string): void {
     setActiveTab(tabId);
+    dispatch('select');
   }
 
   function handleClose(event: MouseEvent, tabId: string): void {
     event.stopPropagation();
+    const wasActive = $activeTabId === tabId;
     removeTab(tabId);
+    if (wasActive) dispatch('select');
   }
 
   function getShortName(filePath: string): string {

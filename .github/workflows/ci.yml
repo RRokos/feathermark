@@ -26,6 +26,10 @@ jobs:
         working-directory: mdreader
         run: npm test
 
+      - name: Render Markdown samples
+        working-directory: mdreader
+        run: npm run test:smoke
+
       - name: Type check
         working-directory: mdreader
         run: npm run check

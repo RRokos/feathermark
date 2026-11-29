@@ -1,11 +1,12 @@
+mod embeds;
+use embeds::{EmbedAccess, is_markdown};
 use log::{info, error};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use notify::{Watcher, RecommendedWatcher, RecursiveMode, Event, Config};
 use tauri::{Manager, Emitter, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -40,8 +41,8 @@ pub struct SearchResult {
 
 pub struct AppState {
     pub pending_file_path: Mutex<Option<String>>,
-    /// Per-window watcher stop signals, keyed by window label
-    pub watcher_stop_signals: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    watchers: Mutex<HashMap<String, RecommendedWatcher>>,
+    embed_access: Mutex<HashMap<String, EmbedAccess>>,
     pub window_counter: AtomicU64,
 }
 
@@ -49,14 +50,15 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             pending_file_path: Mutex::new(None),
-            watcher_stop_signals: Mutex::new(HashMap::new()),
+            watchers: Mutex::new(HashMap::new()),
+            embed_access: Mutex::new(HashMap::new()),
             window_counter: AtomicU64::new(0),
         }
     }
 }
 
 #[tauri::command]
-fn read_file(path: String) -> Result<FileResult, String> {
+fn read_file(window: tauri::Window, state: State<'_, AppState>, path: String) -> Result<FileResult, String> {
     info!("Reading file: {}", path);
 
     let path_buf = if PathBuf::from(&path).is_absolute() {
@@ -81,6 +83,8 @@ fn read_file(path: String) -> Result<FileResult, String> {
     match fs::read_to_string(&path_buf) {
         Ok(content) => {
             info!("Successfully read file: {} ({} bytes)", path_buf.display(), content.len());
+            state.embed_access.lock().unwrap_or_else(|e| e.into_inner())
+                .entry(window.label().to_owned()).or_default().register(&path_buf);
             Ok(FileResult {
                 content,
                 path: path_buf.to_string_lossy().to_string(),
@@ -91,6 +95,21 @@ fn read_file(path: String) -> Result<FileResult, String> {
             Err(format!("Failed to read file: {}", e))
         }
     }
+}
+
+#[tauri::command]
+fn read_embed_file(
+    window: tauri::Window, state: State<'_, AppState>,
+    document_path: PathBuf, ancestors: Vec<PathBuf>, target: PathBuf,
+) -> Result<FileResult, String> {
+    let access = state.embed_access.lock().unwrap_or_else(|e| e.into_inner());
+    let scope = access.get(window.label()).ok_or("No document is open in this window")?;
+    let path = scope.resolve(&document_path, &ancestors, &target)?;
+    drop(access);
+    Ok(FileResult {
+        content: fs::read_to_string(&path).map_err(|e| e.to_string())?,
+        path: path.to_string_lossy().into_owned(),
+    })
 }
 
 #[tauri::command]
@@ -185,7 +204,7 @@ fn collect_markdown_files(dir: &PathBuf, results: &mut Vec<MarkdownFileEntry>, d
 
         if path.is_dir() {
             collect_markdown_files(&path, results, depth + 1);
-        } else if name.ends_with(".md") || name.ends_with(".markdown") {
+        } else if is_markdown(&path) {
             results.push(MarkdownFileEntry {
                 name,
                 path: path.to_string_lossy().to_string(),
@@ -195,13 +214,16 @@ fn collect_markdown_files(dir: &PathBuf, results: &mut Vec<MarkdownFileEntry>, d
 }
 
 #[tauri::command]
-fn list_markdown_files(root: String) -> Result<Vec<MarkdownFileEntry>, String> {
+fn list_markdown_files(window: tauri::Window, state: State<'_, AppState>, root: String) -> Result<Vec<MarkdownFileEntry>, String> {
     info!("Listing markdown files in: {}", root);
 
     let root_path = PathBuf::from(&root);
     if !root_path.is_dir() {
         return Err(format!("Not a directory: {}", root));
     }
+    let vault = dunce::canonicalize(&root_path).map_err(|e| e.to_string())?;
+    state.embed_access.lock().unwrap_or_else(|e| e.into_inner())
+        .entry(window.label().to_owned()).or_default().vault = Some(vault);
 
     let mut results: Vec<MarkdownFileEntry> = Vec::new();
     collect_markdown_files(&root_path, &mut results, 0);
@@ -264,61 +286,30 @@ fn search_files(root: String, query: String) -> Result<Vec<SearchResult>, String
 fn watch_file(window: tauri::Window, path: String, state: State<'_, AppState>) -> Result<(), String> {
     info!("Starting to watch file: {} (window: {})", path, window.label());
 
-    let path_buf = PathBuf::from(&path);
-    let window_label = window.label().to_string();
-
-    // Stop previous watcher for THIS window only
-    {
-        let mut signals = state.watcher_stop_signals.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(old_signal) = signals.remove(&window_label) {
-            old_signal.store(true, Ordering::Release);
-        }
-    }
-
-    // Create new stop signal for the new watcher
-    let stop_signal = Arc::new(AtomicBool::new(false));
-    {
-        let mut signals = state.watcher_stop_signals.lock().unwrap_or_else(|e| e.into_inner());
-        signals.insert(window_label.clone(), Arc::clone(&stop_signal));
-    }
-
-    let window_clone = window.clone();
-    let path_clone = path.clone();
-
-    thread::spawn(move || {
-        let watcher_result = RecommendedWatcher::new(
-            move |res: Result<Event, notify::Error>| {
-                if let Ok(event) = res {
-                    if let notify::EventKind::Modify(_) = event.kind {
-                        info!("File modified externally: {}", path_clone);
-                        let _ = window_clone.emit("file-changed", &path_clone);
-                    }
+    let watched_path = dunce::canonicalize(&path).map_err(|e| e.to_string())?;
+    let directory = watched_path.parent().ok_or("File has no parent directory")?.to_owned();
+    let label = window.label().to_owned();
+    let mut watcher = RecommendedWatcher::new(
+        move |res: Result<Event, notify::Error>| {
+            if let Ok(event) = res {
+                if matches!(event.kind, notify::EventKind::Create(_) | notify::EventKind::Modify(_) | notify::EventKind::Remove(_))
+                    && event.paths.contains(&watched_path)
+                {
+                    let _ = window.emit_to(window.label(), "file-changed", &path);
                 }
-            },
-            Config::default(),
-        );
-
-        match watcher_result {
-            Ok(mut watcher) => {
-                if let Err(e) = watcher.watch(path_buf.as_path(), RecursiveMode::NonRecursive) {
-                    error!("Failed to watch file: {:?}", e);
-                    return;
-                }
-
-                // Poll until stop signal is set
-                while !stop_signal.load(Ordering::Acquire) {
-                    thread::sleep(Duration::from_millis(500));
-                }
-
-                info!("Watcher stopped for: {} (window: {})", path_buf.display(), window_label);
             }
-            Err(e) => {
-                error!("Failed to create watcher: {:?}", e);
-            }
-        }
-    });
-
+        },
+        Config::default(),
+    ).map_err(|e| e.to_string())?;
+    // Observe the directory so saving via rename/replacement keeps the subscription alive.
+    watcher.watch(&directory, RecursiveMode::NonRecursive).map_err(|e| e.to_string())?;
+    state.watchers.lock().unwrap_or_else(|e| e.into_inner()).insert(label, watcher);
     Ok(())
+}
+
+#[tauri::command]
+fn unwatch_file(window: tauri::Window, state: State<'_, AppState>) {
+    state.watchers.lock().unwrap_or_else(|e| e.into_inner()).remove(window.label());
 }
 
 /// Validate an editor command string to prevent command injection.
@@ -429,7 +420,7 @@ fn create_file_window(app: &tauri::AppHandle, file_path: &str) -> Result<(), Str
         WebviewUrl::App("index.html".into())
     };
 
-    WebviewWindowBuilder::new(app, &label, url)
+    let window = WebviewWindowBuilder::new(app, &label, url)
         .initialization_script(&init_script)
         .title(format!("Feathermark — {}", file_name))
         .inner_size(1200.0, 800.0)
@@ -438,6 +429,9 @@ fn create_file_window(app: &tauri::AppHandle, file_path: &str) -> Result<(), Str
         .build()
         .map_err(|e| format!("Failed to create window: {}", e))?;
 
+    if let Err(e) = window.set_focus() {
+        error!("Failed to focus new window '{}': {}", label, e);
+    }
     info!("Created new window '{}' for file: {}", label, file_path);
     Ok(())
 }
@@ -458,7 +452,7 @@ fn create_welcome_window(app: &tauri::AppHandle) -> Result<(), String> {
         WebviewUrl::App("index.html".into())
     };
 
-    WebviewWindowBuilder::new(app, &label, url)
+    let window = WebviewWindowBuilder::new(app, &label, url)
         .title("Feathermark")
         .inner_size(1200.0, 800.0)
         .min_inner_size(800.0, 600.0)
@@ -466,12 +460,15 @@ fn create_welcome_window(app: &tauri::AppHandle) -> Result<(), String> {
         .build()
         .map_err(|e| format!("Failed to create window: {}", e))?;
 
+    if let Err(e) = window.set_focus() {
+        error!("Failed to focus welcome window '{}': {}", label, e);
+    }
     info!("Created new welcome window '{}'", label);
     Ok(())
 }
 
 #[tauri::command]
-fn open_in_new_window(app: tauri::AppHandle, path: String) -> Result<(), String> {
+async fn open_in_new_window(app: tauri::AppHandle, path: String) -> Result<(), String> {
     create_file_window(&app, &path)
 }
 
@@ -489,32 +486,36 @@ pub fn run() {
                 } else {
                     PathBuf::from(&cwd).join(arg)
                 };
-                if p.exists() && (arg.ends_with(".md") || arg.ends_with(".markdown")) {
+                if p.is_file() && is_markdown(&p) {
                     Some(p.to_string_lossy().to_string())
                 } else {
                     None
                 }
             });
 
-            if let Some(file_path) = file_path {
-                info!("Opening file in new window: {}", file_path);
-                if let Err(e) = create_file_window(app, &file_path) {
-                    error!("Failed to create new window: {}", e);
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.emit("open-file", file_path);
-                    }
-                }
-            } else {
-                // No file — open a new independent welcome window
-                info!("No valid file in argv, creating new welcome window");
-                if let Err(e) = create_welcome_window(app) {
-                    error!("Failed to create welcome window: {}", e);
-                    // Fallback: focus existing main window
-                    if let Some(window) = app.get_webview_window("main") {
+            // WebView2 needs the UI thread to keep pumping messages during window creation.
+            let app = app.clone();
+            thread::spawn(move || {
+                let result = match file_path.as_deref() {
+                    Some(path) => create_file_window(&app, path),
+                    None => create_welcome_window(&app),
+                };
+                if let Err(e) = result {
+                    error!("Failed to create window on relaunch: {}", e);
+                    let existing = app.get_webview_window("main")
+                        .or_else(|| app.webview_windows().into_values().next());
+                    if let Some(window) = existing {
+                        if let Some(path) = file_path {
+                            let _ = window.emit_to(window.label(), "open-file", path);
+                        }
+                        let _ = window.show();
+                        if window.is_minimized().unwrap_or(false) {
+                            let _ = window.unminimize();
+                        }
                         let _ = window.set_focus();
                     }
                 }
-            }
+            });
         }))
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
@@ -522,13 +523,9 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let WindowEvent::Destroyed = event {
                 let label = window.label().to_string();
-                // Clean up watcher thread for this window
                 if let Some(state) = window.try_state::<AppState>() {
-                    let mut signals = state.watcher_stop_signals.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(signal) = signals.remove(&label) {
-                        signal.store(true, Ordering::Release);
-                        info!("Cleaned up watcher for destroyed window: {}", label);
-                    }
+                    state.watchers.lock().unwrap_or_else(|e| e.into_inner()).remove(&label);
+                    state.embed_access.lock().unwrap_or_else(|e| e.into_inner()).remove(&label);
                 }
             }
         })
@@ -549,7 +546,7 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![read_file, read_directory, get_pending_file_path, watch_file, list_markdown_files, search_files, open_in_editor, open_in_new_window])
+        .invoke_handler(tauri::generate_handler![read_file, read_embed_file, read_directory, get_pending_file_path, watch_file, unwatch_file, list_markdown_files, search_files, open_in_editor, open_in_new_window])
         .run(tauri::generate_context!())
         .unwrap_or_else(|e| {
             error!("Failed to run Tauri application: {}", e);

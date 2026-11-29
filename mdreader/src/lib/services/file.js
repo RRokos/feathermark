@@ -19,6 +19,16 @@ export async function openFile(filePath) {
 }
 
 /**
+ * @param {string} documentPath
+ * @param {string[]} ancestors Canonical paths returned by earlier nested reads in this branch.
+ * @param {string} target
+ * @returns {Promise<{content: string, path: string}>}
+ */
+export function readEmbedFile(documentPath, ancestors, target) {
+  return invoke('read_embed_file', { documentPath, ancestors, target });
+}
+
+/**
  * @param {string} filePath
  * @returns {string}
  */
@@ -63,15 +73,19 @@ export async function watchFile(filePath) {
   }
 }
 
+export function unwatchFile() {
+  return invoke('unwatch_file');
+}
+
 /**
  * Open a file in an external editor.
- * Uses the user-configured editor from Settings, or system default if not configured.
+ * Uses the user-configured editor from Settings, defaulting to Windows Notepad.
  * @param {string} filePath
  * @returns {Promise<void>}
  */
 export async function openInEditor(filePath) {
-  let saved = '';
-  try { saved = localStorage.getItem(EDITOR_KEY) || ''; } catch {}
+  let saved = 'notepad';
+  try { saved = localStorage.getItem(EDITOR_KEY) || 'notepad'; } catch {}
   try {
     await invoke('open_in_editor', { path: filePath, editor: saved });
   } catch (/** @type {any} */ error) {

@@ -25,94 +25,30 @@ export function renderKatex(latex, options = {}) {
 }
 
 /**
- * Walk all text nodes in a container and replace $...$ and $$...$$ with rendered KaTeX.
- * Operates on the DOM directly to avoid corrupting HTML attributes.
+ * Render only formulas identified by the Markdown tokenizer.
  * @param {HTMLElement} container
- * @returns {void}
  */
 export function renderMathInDOM(container) {
-  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, null);
-  const textNodes = [];
-
-  while (walker.nextNode()) {
-    textNodes.push(walker.currentNode);
-  }
-
-  for (const node of textNodes) {
-    const parent = node.parentNode;
-    if (!parent) continue;
-
-    // Skip nodes inside <code>, <pre>, <script>, <style>, <svg>
-    const tag = parent.nodeName.toLowerCase();
-    if (tag === 'code' || tag === 'pre' || tag === 'script' || tag === 'style' || tag === 'svg') continue;
-    // Also skip if any ancestor is code/pre
-    let skip = false;
-    let ancestor = parent.parentNode;
-    while (ancestor && ancestor !== container) {
-      const aTag = ancestor.nodeName.toLowerCase();
-      if (aTag === 'code' || aTag === 'pre') { skip = true; break; }
-      ancestor = ancestor.parentNode;
+  for (const marker of container.querySelectorAll('.math-inline, .math-display')) {
+    const displayMode = marker.classList.contains('math-display');
+    const source = marker.textContent || '';
+    // Inline HTML can put Markdown text inside a literal code element.
+    if (marker.closest('code, pre')) {
+      const delimiter = displayMode ? '$$' : '$';
+      marker.replaceWith(delimiter + source + delimiter);
+      continue;
     }
-    if (skip) continue;
-
-    const text = node.textContent || '';
-    if (!text.includes('$')) continue;
-
-    // Match block math $$...$$ and inline math $...$
-    // Inline: allow any chars except newline between single $, non-greedy
-    const combinedRegex = /\$\$([\s\S]*?)\$\$|(?<!\$)\$(?!\$)(.+?)\$(?!\$)/g;
-    let lastIndex = 0;
-    let match;
-    const fragments = [];
-    let hasMatch = false;
-
-    while ((match = combinedRegex.exec(text)) !== null) {
-      hasMatch = true;
-
-      // Text before the match
-      if (match.index > lastIndex) {
-        fragments.push(document.createTextNode(text.slice(lastIndex, match.index)));
-      }
-
-      const isBlock = match[1] !== undefined;
-      let latex = (isBlock ? match[1] : match[2]).trim();
-
-      // In LaTeX, bare % starts a comment that swallows the rest of the line.
-      // Obsidian/KaTeX users expect % to render as a literal percent sign.
-      // Escape unescaped % to \% so KaTeX treats it as text.
-      latex = latex.replace(/(?<!\\)%/g, '\\%');
-
-      try {
-        const rendered = katex.renderToString(latex, {
-          displayMode: isBlock,
-          throwOnError: false,
-          strict: false,
-          trust: false
-        });
-        const span = document.createElement(isBlock ? 'div' : 'span');
-        if (isBlock) span.className = 'katex-display';
-        span.innerHTML = rendered;
-        fragments.push(span);
-      } catch (/** @type {any} */ error) {
-        const errSpan = document.createElement('span');
-        errSpan.className = 'katex-error';
-        errSpan.textContent = error.message;
-        fragments.push(errSpan);
-      }
-
-      lastIndex = match.index + match[0].length;
+    const latex = source.trim().replace(/(?<!\\)%/g, '\\%');
+    try {
+      katex.render(latex, /** @type {HTMLElement} */ (marker), {
+        displayMode,
+        throwOnError: false,
+        strict: false,
+        trust: false
+      });
+    } catch (error) {
+      marker.className = 'katex-error';
+      marker.textContent = String(error);
     }
-
-    if (!hasMatch) continue;
-
-    // Remaining text after last match
-    if (lastIndex < text.length) {
-      fragments.push(document.createTextNode(text.slice(lastIndex)));
-    }
-
-    // Replace the text node with fragments
-    const frag = document.createDocumentFragment();
-    for (const f of fragments) frag.appendChild(f);
-    parent.replaceChild(frag, node);
   }
 }

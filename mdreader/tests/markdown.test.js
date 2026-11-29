@@ -1,5 +1,8 @@
+// @vitest-environment jsdom
 import { describe, it, expect } from 'vitest';
 import fs from 'fs';
+import { renderMathInDOM } from '../src/lib/renderer/katex.js';
+import { sanitizeMarkdownHtml, svgStrippingConfig } from '../src/lib/renderer/sanitize.js';
 import path from 'path';
 import {
   renderMarkdown,
@@ -261,13 +264,11 @@ describe('regression', () => {
     expect(html).toContain('Danger!');
   });
 
-  it('nested callouts — inner callout rendered as blockquote (known limitation)', () => {
-    // NOTE: > > [!type] nested callouts are NOT currently supported.
-    // The inner callout is rendered as a blockquote, not a callout div.
-    const md = '> [!note] Outer\n> Content\n>\n> > [!warning] Inner\n> > Inner content';
+  it('nests the inner callout, then resumes the outer body', () => {
+    const md = '> [!note] Outer\n> Content\n>\n> > [!warning] Inner\n> > **Inner** content\n>\n> Outer again';
     const html = renderMarkdown(md);
-    expect(html).toContain('callout-note');
-    expect(html).toContain('<blockquote');
+    expect(html).toMatch(/callout-note[\s\S]*callout-warning[\s\S]*<strong>Inner<\/strong> content/);
+    expect(html).toMatch(/<\/div><\/div>\s*<p>Outer again<\/p>\s*<\/div><\/div>/);
   });
 
   it('footnote with multiline definition', () => {
@@ -354,5 +355,105 @@ describe('embed meta parsing', () => {
     const html = preprocessEmbeds('![[note]]', new Set());
     expect(html).toContain('embed-markdown');
     expect(html).toContain('data-embed-path');
+  });
+});
+
+describe('Markdown links and headings', () => {
+  it('builds matching fragments for same-note and cross-note wiki links', () => {
+    const html = renderMarkdown('[[#实验 结果]] [[Notes#实验 结果|查看]]\n\n## 实验 **结果**');
+    const fragment = encodeURIComponent('实验-结果');
+    expect(html).toContain('id="实验-结果"');
+    expect(html).toContain('href="#' + fragment + '"');
+    expect(html).toContain('href="/vault/Notes#' + fragment + '"');
+  });
+
+  it('deduplicates heading ids per document, including explicit suffix collisions', () => {
+    const html = renderMarkdown('# File\n\n# File-1\n\n# File\n\n# File');
+    expect([...html.matchAll(/id="(.*?)"/g)].map(match => match[1]))
+      .toEqual(['file', 'file-1', 'file-2', 'file-3']);
+    expect(renderMarkdown('# File')).toContain('id="file"');
+  });
+
+  it('emits a keyboard-accessible link to the footnote definition', () => {
+    const html = renderMarkdown('See[^source].\n\n[^source]: Notes');
+    expect(html).toContain('<a href="#footnote-source">[source]</a>');
+    expect(html).toContain('<li id="footnote-source">');
+  });
+
+  it('retains both copies of a sibling note embed for recursive processing', () => {
+    const html = renderMarkdown('![[A.md]]\n\n![[A.md]]');
+    expect(html.match(/data-embed-path="A\.md"/g)).toHaveLength(2);
+    expect(html).not.toContain('Circular');
+  });
+});
+
+describe('YAML metadata', () => {
+  it('reads Obsidian block and flow lists without losing literal scalar values', () => {
+    const result = parseFrontmatter('---\r\ntags:\r\n  - research\r\n  - 实验\r\naliases: ["One, two", "My note"]\r\ntitle: 001\r\n---\r\nBody');
+    expect(result).toEqual({
+      frontmatter: {tags: ['research', '实验'], aliases: ['One, two', 'My note'], title: '001'},
+      body: 'Body'
+    });
+  });
+
+  it('leaves malformed metadata visible and only recognizes a leading header', () => {
+    for (const source of ['---\ntags: [unclosed\n---\nBody', 'Body\n---\ntitle: Other\n---\n']) {
+      expect(parseFrontmatter(source)).toEqual({frontmatter: null, body: source});
+    }
+  });
+});
+
+describe('math delimiter scope', () => {
+  it('keeps headings and paragraph boundaries between ordinary dollar amounts', () => {
+    const html = renderMarkdown('Ticket $10.\n\n## Rates\n\nFull price $20.');
+    expect(html).toBe('<p>Ticket $10.</p>\n<h2 id="rates">Rates</h2>\n<p>Full price $20.</p>\n');
+  });
+
+  it('distinguishes currency, escaped dollars and code from numeric formulas', () => {
+    const html = renderMarkdown('Costs $10 to $20. Math $20$. Literal \\$x\\$ or \x60$y$\x60.\n\n~~~text\n$z$\n~~~');
+    expect(html.match(/class="math-inline"/g)).toHaveLength(1);
+    expect(html).toContain('<span class="math-inline">20</span>');
+    expect(html).toContain('Literal $x$ or <code>$y$</code>');
+    expect(html).toContain('<code>$z$');
+  });
+
+  it('preserves TeX escapes and raw comparisons through HTML rendering', () => {
+    const html = renderMarkdown('Inline $x < y$.\n\n$$\n\\left\\{x & y\\right\\}\n\n+1\n$$');
+    expect(html).toContain('<span class="math-inline">x &lt; y</span>');
+    expect(html).toContain('<div class="math-display">\\left\\{x &amp; y\\right\\}\n\n+1</div>');
+    expect(renderMarkdown('<img alt="$x$" src="photo.jpg">')).not.toContain('math-inline');
+  });
+
+  it('recognizes multiline display formulas with delimiters on content-bearing lines', () => {
+    const html = renderMarkdown('$$x < 3\n\n+ y$$');
+    expect(html).toContain('<div class="math-display">x &lt; 3');
+    expect(html).toContain('+ y</div>');
+  });
+
+  it('keeps both absolute-value and norm operators inside a single table cell', () => {
+    const html = renderMarkdown('| Formula | Value |\n|---|---|\n| $|x|$ | $\\|v\\|$ |');
+    expect(html).toContain('<td><span class="math-inline">|x|</span></td>');
+    expect(html).toContain('<td><span class="math-inline">\\|v\\|</span></td>');
+  });
+
+  it('recognizes math in raw HTML text, preserving attributes and code examples', () => {
+    const html = renderMarkdown('<div title="$attribute$">$a &lt; b$ <code>$example$</code></div>');
+    expect(html).toContain('title="$attribute$"');
+    expect(html).toContain('<span class="math-inline">a &lt; b</span>');
+    expect(html).toContain('<code>$example$</code>');
+  });
+
+  it('does not pair a price with a dollar in later code or an HTML attribute', () => {
+    for (const following of ['\x60$code$\x60', '<span title="$attr$">ok</span>', '<code>$literal$</code>']) {
+      const html = renderMarkdown('Price $20. Literal \\$draft\\$ or ' + following + '. Formula $x<5$.');
+      const article = document.createElement('article');
+      article.innerHTML = sanitizeMarkdownHtml(html, svgStrippingConfig);
+      renderMathInDOM(article);
+      expect(article.querySelectorAll('.katex')).toHaveLength(1);
+      expect(article.querySelector('annotation')?.textContent).toBe('x<5');
+      expect(article.textContent).toContain('Price $20. Literal $draft$');
+      if (following.includes('code')) expect(article.querySelector('code')?.textContent).toMatch(/^\$(code|literal)\$$/);
+      if (following.includes('title=')) expect(article.querySelector('[title]')?.getAttribute('title')).toBe('$attr$');
+    }
   });
 });

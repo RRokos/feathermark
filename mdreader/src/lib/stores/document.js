@@ -1,4 +1,4 @@
-import { writable, derived } from 'svelte/store';
+import { writable, derived, get } from 'svelte/store';
 
 /** @type {any} */
 const initialDocState = {
@@ -162,40 +162,59 @@ svgEnabled.subscribe((val) => {
 
 export const documentState = writable(initialDocState);
 
-// Recent files store with localStorage persistence
-const STORAGE_KEY = 'mdreader_recent_files';
-
-/**
- * @returns {string[]}
+/** Recent lists share the same storage keys across all document windows.
+ * @param {string} key
  */
-function loadRecentFiles() {
-  if (typeof localStorage !== 'undefined') {
+function createRecentList(key) {
+  /** @returns {string[] | null} */
+  function read() {
     try {
-      const stored = localStorage.getItem(STORAGE_KEY);
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        return Array.isArray(parsed) ? parsed.filter(f => typeof f === 'string') : [];
-      }
-      return [];
+      const entries = JSON.parse(localStorage.getItem(key) || '[]');
+      return Array.isArray(entries) ? entries.filter(entry => typeof entry === 'string') : [];
     } catch {
-      return [];
+      return null;
     }
   }
-  return [];
-}
 
-/**
- * @param {string[]} files
- */
-function saveRecentFiles(files) {
-  if (typeof localStorage !== 'undefined') {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(files));
-    } catch {}
+  const store = writable(read() || [], set => {
+    if (typeof window === 'undefined') return;
+    function refresh() {
+      const entries = read();
+      if (entries !== null) set(entries);
+    }
+    /** @param {StorageEvent} event */
+    function onStorage(event) {
+      if (event.key === key || event.key === null) refresh();
+    }
+    window.addEventListener('storage', onStorage);
+    refresh();
+    return () => window.removeEventListener('storage', onStorage);
+  });
+
+  /** @param {(paths: string[]) => string[]} change */
+  function update(change) {
+    function commit() {
+      const next = change(read() ?? get(store));
+      try { localStorage.setItem(key, JSON.stringify(next)); } catch {}
+      store.set(next);
+    }
+    // Serialize read/modify/write across WebView windows, including clear and remove.
+    if (globalThis.navigator?.locks) return navigator.locks.request(key, commit);
+    commit();
   }
+
+  return {
+    subscribe: store.subscribe,
+    /** @param {string} path */
+    add: path => update(paths => [path, ...paths.filter(entry => entry !== path)].slice(0, 10)),
+    /** @param {string} path */
+    remove: path => update(paths => paths.filter(entry => entry !== path)),
+    clear: () => update(() => [])
+  };
 }
 
-export const recentFiles = writable(loadRecentFiles());
+export const recentFiles = createRecentList('mdreader_recent_files');
+export const recentVaults = createRecentList('mdreader_recent_vaults');
 
 /**
  * @param {string} filePath
@@ -247,87 +266,14 @@ export function clearDocument() {
   documentState.set({ ...initialDocState });
 }
 
-/**
- * @param {string} filePath
- */
-export function addToRecentFiles(filePath) {
-  recentFiles.update(files => {
-    const filtered = files.filter(f => f !== filePath);
-    const updated = [filePath, ...filtered].slice(0, 10);
-    saveRecentFiles(updated);
-    return updated;
-  });
-}
-
-/**
- * @param {string} filePath
- */
-export function removeRecentFile(filePath) {
-  recentFiles.update(files => {
-    const updated = files.filter(f => f !== filePath);
-    saveRecentFiles(updated);
-    return updated;
-  });
-}
-
-export function clearRecentFiles() {
-  recentFiles.set([]);
-  saveRecentFiles([]);
-}
-
-// ─── Recent vaults store ─────────────────────────────────────────────
-
-const VAULT_STORAGE_KEY = 'mdreader_recent_vaults';
-
-function loadRecentVaults() {
-  if (typeof localStorage !== 'undefined') {
-    try {
-      const stored = localStorage.getItem(VAULT_STORAGE_KEY);
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        return Array.isArray(parsed) ? parsed.filter(v => typeof v === 'string') : [];
-      }
-      return [];
-    } catch {
-      return [];
-    }
-  }
-  return [];
-}
-
-/**
- * @param {string[]} vaults
- */
-function saveRecentVaults(vaults) {
-  if (typeof localStorage !== 'undefined') {
-    try {
-      localStorage.setItem(VAULT_STORAGE_KEY, JSON.stringify(vaults));
-    } catch {}
-  }
-}
-
-export const recentVaults = writable(loadRecentVaults());
-
-/**
- * @param {string} vaultPath
- */
-export function addToRecentVaults(vaultPath) {
-  recentVaults.update(/** @param {string[]} vaults */ vaults => {
-    const filtered = vaults.filter(/** @param {string} v */ v => v !== vaultPath);
-    const updated = [vaultPath, ...filtered].slice(0, 10);
-    saveRecentVaults(updated);
-    return updated;
-  });
-}
-
-export function clearRecentVaults() {
-  recentVaults.set([]);
-  saveRecentVaults([]);
-}
+export const addToRecentFiles = recentFiles.add;
+export const removeRecentFile = recentFiles.remove;
+export const clearRecentFiles = recentFiles.clear;
+export const addToRecentVaults = recentVaults.add;
+export const clearRecentVaults = recentVaults.clear;
 
 export function clearAllRecents() {
-  clearRecentFiles();
-  clearRecentVaults();
+  return Promise.all([clearRecentFiles(), clearRecentVaults()]);
 }
 
 /**

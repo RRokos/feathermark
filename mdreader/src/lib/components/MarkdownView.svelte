@@ -1,175 +1,105 @@
 <script lang="ts">
-  import { afterUpdate, tick, createEventDispatcher } from 'svelte';
-  import { renderMarkdown, parseFrontmatter } from '$lib/parser/markdown.js';
+  import { onDestroy, createEventDispatcher } from 'svelte';
+  import { renderMarkdown, parseFrontmatter, headingSlug } from '$lib/parser/markdown.js';
   import { renderMathInDOM } from '$lib/renderer/katex.js';
   import { processMermaidBlocks } from '$lib/renderer/mermaid.js';
-  import { processEmbeds } from '$lib/renderer/embed.js';
+  import { getEmbedSourcePath, processEmbeds } from '$lib/renderer/embed.js';
   import { processLocalImageSources } from '$lib/renderer/assets.js';
   import { sanitizeMarkdownHtml, svgStrippingConfig } from '$lib/renderer/sanitize.js';
   import { svgEnabled } from '$lib/stores/document.js';
-  import DOMPurify from 'dompurify';
+  import { decodeLinkPart, isMarkdownPath, joinPath } from '$lib/services/navigation.js';
+  import { getDirectory } from '$lib/services/file.js';
 
   export let content: string = '';
   export let filePath: string = '';
   export let isDark: boolean = false;
   export let vaultRoot: string = '';
 
-  const dispatch = createEventDispatcher<{ navigate: { path: string; anchor: string | null } }>();
+  const dispatch = createEventDispatcher<{ navigate: { path: string; anchor: string | null; wiki: boolean; source: string } }>();
 
   let container: HTMLDivElement | null = null;
-  let renderedHtml: string = '';
-  let parsedContent: string = '';
-  let mermaidProcessed: boolean = false;
-  let lastAppliedHtml: string = '';
-  let renderGeneration: number = 0;
+  let renderGeneration = 0;
+  $: parsed = parseFrontmatter(content);
+  $: renderedHtml = sanitizeMarkdownHtml(renderMarkdown(parsed.body), $svgEnabled ? {} : svgStrippingConfig);
+  $: if (container) renderInto(container, renderedHtml, filePath, vaultRoot, isDark);
+  onDestroy(() => { ++renderGeneration; });
 
-  let frontmatterHtml: string = '';
+  async function renderInto(host: HTMLDivElement, html: string, path: string, root: string, dark: boolean) {
+    const generation = ++renderGeneration;
+    const node = document.createElement('div');
+    node.innerHTML = html;
+    host.replaceChildren(node);
+    processLocalImageSources(node, path, root);
+    renderMathInDOM(node);
 
-  $: {
-    const result = parseFrontmatter(content);
-    parsedContent = result.body;
-
-    // Build frontmatter display
-    if (result.frontmatter && Object.keys(result.frontmatter).length > 0) {
-      const rows = Object.entries(result.frontmatter)
-        .map(([k, v]) => `<tr><td class="fm-key">${DOMPurify.sanitize(k)}</td><td class="fm-val">${DOMPurify.sanitize(String(v))}</td></tr>`)
-        .join('');
-      frontmatterHtml = `<div class="frontmatter"><table>${rows}</table></div>`;
-    } else {
-      frontmatterHtml = '';
-    }
-
-    const rawHtml = renderMarkdown(parsedContent);
-    const purifyOverrides = $svgEnabled ? {} : svgStrippingConfig;
-    renderedHtml = frontmatterHtml + sanitizeMarkdownHtml(rawHtml, purifyOverrides);
-    mermaidProcessed = false;
-    renderGeneration++;
-  }
-
-  const MERMAID_FIT_KEY = 'mdreader_mermaid_fit';
-
-  afterUpdate(async (): Promise<void> => {
-    if (container && renderedHtml && renderedHtml !== lastAppliedHtml) {
-      lastAppliedHtml = renderedHtml;
-      const gen = renderGeneration;
-      container.innerHTML = renderedHtml;
-      processLocalImageSources(container, filePath, vaultRoot);
-
-      // Process math using DOM-based approach (safe against HTML attribute corruption)
-      renderMathInDOM(container);
-
-      if (!mermaidProcessed) {
-        mermaidProcessed = true;
-        await tick();
-        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-        if (container && gen === renderGeneration) {
-          await processMermaidBlocks(container, isDark);
-
-          // Apply sizing based on setting
-          const fitWidth = localStorage.getItem(MERMAID_FIT_KEY) === 'true';
-          container.querySelectorAll('.mermaid-diagram').forEach((el) => {
-            const svg = el.querySelector('svg');
-            if (!svg) return;
-
-            if (fitWidth) {
-              svg.style.width = '100%';
-              svg.style.height = 'auto';
-              svg.style.maxWidth = '100%';
-            } else {
-              // Obsidian style: original size, page scrolls horizontally
-              const origWidth = svg.getAttribute('data-original-width');
-              if (origWidth) {
-                svg.style.width = origWidth + 'px';
-                svg.style.height = 'auto';
-                svg.style.maxWidth = 'none';
-              }
-            }
-          });
+    if (node.querySelector('pre.mermaid-block')) {
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+      if (generation !== renderGeneration) return;
+      await processMermaidBlocks(node, dark);
+      if (generation !== renderGeneration) return;
+      const fit = localStorage.getItem('mdreader_mermaid_fit') === 'true';
+      for (const svg of node.querySelectorAll<SVGElement>('.mermaid-diagram svg')) {
+        const original = svg.getAttribute('data-original-width');
+        if (fit || original) {
+          svg.style.width = fit ? '100%' : original + 'px';
+          svg.style.maxWidth = fit ? '100%' : 'none';
+          svg.style.height = 'auto';
         }
       }
-
-      // Process embeds (skip if content changed during mermaid processing)
-      if (gen === renderGeneration && container) {
-        await processEmbeds(container, filePath, vaultRoot);
-      }
     }
-  });
-
-  function getBasePath(): string {
-    if (!filePath) return '';
-    const parts: string[] = filePath.replace(/\\/g, '/').split('/');
-    parts.pop();
-    return parts.join('/');
-  }
-
-  function resolveWikiLink(href: string): string {
-    if (!href) return '#';
-    if (href.startsWith('http://') || href.startsWith('https://')) {
-      return href;
-    }
-    if (href.startsWith('/vault/')) {
-      return href;
-    }
-    return `#${href}`;
+    await processEmbeds(node, path, root, dark);
   }
 
   function handleClick(event: MouseEvent): void {
-    const target: HTMLElement | null = (event.target as HTMLElement).closest('a');
-    if (!target) return;
+    const target = (event.target as Element)?.closest('a');
+    const href = target?.getAttribute('href');
+    if (!target || !href) return;
 
-    const href: string | null = target.getAttribute('href');
-    if (!href) return;
-
-    if (href.startsWith('/vault/')) {
+    if (/^https?:\/\//i.test(href)) {
       event.preventDefault();
-
-      let pagePart: string = decodeURIComponent(href.replace('/vault/', ''));
-      let anchor: string = '';
-
-      if (pagePart.includes('#')) {
-        const parts: string[] = pagePart.split('#');
-        pagePart = parts[0];
-        anchor = parts.slice(1).join('#');
-      }
-
-      // Use vault root for /vault/ links so embeds resolve correctly
-      const base: string = vaultRoot || getBasePath();
-      const fullPath: string = `${base}/${pagePart}.md`;
-
-      dispatch('navigate', { path: fullPath, anchor: anchor || null });
-    } else if (href.startsWith('#')) {
-      event.preventDefault();
-      const heading = container?.querySelector(href);
-      if (heading instanceof Element) {
-        heading.scrollIntoView({ behavior: 'smooth' });
-      }
-    } else if (href.startsWith('http://') || href.startsWith('https://')) {
-      // Open external links in system browser
-      event.preventDefault();
-      import('@tauri-apps/plugin-opener').then(({ openUrl }) => {
-        openUrl(href);
-      }).catch(() => {
-        // Fallback: try window.open
-        window.open(href, '_blank');
-      });
-    } else {
-      const target = event.target as HTMLElement;
-      if (target.closest('.footnote-ref')) {
-        event.preventDefault();
-        const footnoteId = (target.closest('.footnote-ref') as HTMLElement)?.dataset.footnoteId;
-        if (footnoteId) {
-          const footnoteDef = container?.querySelector(`#footnote-${footnoteId}`);
-          if (footnoteDef) {
-            footnoteDef.scrollIntoView({ behavior: 'smooth' });
-          }
-        }
-      }
+      import('@tauri-apps/plugin-opener').then(({ openUrl }) => openUrl(href))
+        .catch(err => console.error('Failed to open external URL:', err));
+      return;
     }
+
+    const split = href.indexOf('#');
+    const page = split < 0 ? href : href.slice(0, split);
+    const anchor = split < 0 ? null : decodeLinkPart(href.slice(split + 1));
+    const wiki = page.startsWith('/vault/');
+    const name = decodeLinkPart(wiki ? page.slice('/vault/'.length) : page);
+
+    if (!name && anchor !== null) {
+      event.preventDefault();
+      const heading = document.getElementById(anchor) || document.getElementById(headingSlug(anchor));
+      if (heading && container?.contains(heading)) heading.scrollIntoView({ behavior: 'smooth' });
+    } else if (wiki || (isMarkdownPath(name) && !/^[a-z][a-z0-9+.-]*:/i.test(name))) {
+      event.preventDefault();
+      const source = getEmbedSourcePath(target) || filePath;
+      const path = wiki ? name : name.startsWith('/') ? joinPath(vaultRoot || '/', name.slice(1)) : joinPath(getDirectory(source), name);
+      dispatch('navigate', { path, anchor, wiki, source });
+    }
+  }
+
+  function metadataText(value: unknown): string {
+    if (Array.isArray(value) && value.every(item => typeof item === 'string')) return value.join(', ');
+    if (value && typeof value === 'object') {
+      try { return JSON.stringify(value); } catch { return '[Recursive YAML value]'; }
+    }
+    return String(value ?? '');
   }
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-<div class="markdown-view" bind:this={container} on:click={handleClick}></div>
+<div class="markdown-view" on:click={handleClick}>
+  {#if parsed.frontmatter && Object.keys(parsed.frontmatter).length}
+    <div class="frontmatter"><table><tbody>
+      {#each Object.entries(parsed.frontmatter) as [key, value]}
+        <tr><td class="fm-key">{key}</td><td class="fm-val">{metadataText(value)}</td></tr>
+      {/each}
+    </tbody></table></div>
+  {/if}
+  <div bind:this={container}></div>
+</div>
 
 <style>
   .markdown-view {

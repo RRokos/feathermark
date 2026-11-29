@@ -1,41 +1,20 @@
 import mermaid from 'mermaid';
 import DOMPurify from 'dompurify';
 
-let initialized = false;
-let currentTheme = 'default';
-/** @type {Promise<void>|null} */
-let initPromise = null;
+/** @type {'dark'|'default'|null} */
+let currentTheme = null;
 
-/**
- * @param {boolean} isDark
- * @returns {Promise<void>}
- */
-async function initializeMermaid(isDark = false) {
+/** @param {boolean} isDark */
+function initializeMermaid(isDark) {
   const theme = isDark ? 'dark' : 'default';
-
-  if (initialized && currentTheme === theme) return;
-
-  // Guard against concurrent initialization
-  if (initPromise) return initPromise;
-
-  initPromise = (async () => {
-    try {
-      mermaid.initialize({
-        startOnLoad: false,
-        securityLevel: 'strict',
-        theme,
-        fontFamily: 'Arial, sans-serif'
-      });
-      initialized = true;
-      currentTheme = theme;
-      initPromise = null;
-    } catch (e) {
-      console.error('Mermaid init error:', e);
-      initPromise = null;
-    }
-  })();
-
-  return initPromise;
+  if (currentTheme === theme) return;
+  mermaid.initialize({
+    startOnLoad: false,
+    securityLevel: 'strict',
+    theme,
+    fontFamily: 'Arial, sans-serif'
+  });
+  currentTheme = theme;
 }
 
 let mermaidIdCounter = 0;
@@ -46,7 +25,7 @@ let mermaidIdCounter = 0;
  * @returns {Promise<void>}
  */
 export async function processMermaidBlocks(container, isDark = false) {
-  await initializeMermaid(isDark);
+  initializeMermaid(isDark);
 
   // Find mermaid blocks: only explicitly tagged (```mermaid code blocks)
   const mermaidBlocks = container.querySelectorAll('pre.mermaid-block');
@@ -102,8 +81,7 @@ export async function processMermaidBlocks(container, isDark = false) {
  * @returns {void}
  */
 export function resetMermaid() {
-  initialized = false;
-  initPromise = null;
+  currentTheme = null;
 }
 
 export default mermaid;

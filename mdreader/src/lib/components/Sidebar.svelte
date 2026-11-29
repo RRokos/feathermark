@@ -2,6 +2,7 @@
   import { onDestroy } from 'svelte';
   import { readDirectory, getParentDirectory, openInEditor, searchFiles, openInNewWindow } from '$lib/services/file.js';
   import { createEventDispatcher } from 'svelte';
+  import { isMarkdownPath } from '$lib/services/navigation.js';
 
   const dispatch = createEventDispatcher<{ navigate: { path: string } }>();
 
@@ -56,7 +57,7 @@
 
   // Derive filteredEntries WITHOUT a reactive statement that could reset entries
   $: filteredEntries = entries.filter(e =>
-    e.is_dir || e.name.endsWith('.md') || e.name.endsWith('.markdown')
+    e.is_dir || isMarkdownPath(e.name)
   );
 
   /**
@@ -97,7 +98,7 @@
     event.stopPropagation();
     if (entry.is_dir) {
       navigateTo(entry.path);
-    } else if (entry.name.endsWith('.md')) {
+    } else if (isMarkdownPath(entry.name)) {
       dispatch('navigate', { path: entry.path });
     }
   }
@@ -105,7 +106,7 @@
   function handleContextMenu(event: MouseEvent, entry: { name: string; path: string; is_dir: boolean }): void {
     event.preventDefault();
     event.stopPropagation();
-    if (!entry.is_dir && entry.name.endsWith('.md')) {
+    if (!entry.is_dir && isMarkdownPath(entry.name)) {
       contextMenu = { visible: true, x: event.clientX, y: event.clientY, entry };
     }
   }
@@ -198,46 +199,32 @@
     }
   }
 
-  /**
-   * @returns {Promise<void>}
-   */
-  async function loadCurrentDirectory(): Promise<void> {
-    if (currentPath) {
-      loading = true;
-      error = null;
-      try {
-        entries = await readDirectory(currentPath);
-      } catch (err) {
-        error = err instanceof Error ? err.message : String(err);
-        entries = [];
-      } finally {
-        loading = false;
-      }
-    }
-  }
+  let searchSeq = 0;
 
-  function handleSearchInput(): void {
+  function handleSearchInput(event: Event): void {
+    searchQuery = (event.currentTarget as HTMLInputElement).value;
+    const seq = ++searchSeq;
+    const query = searchQuery.trim();
+    const root = rootPath;
     if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
-    if (!searchQuery.trim()) {
-      searchResults = [];
-      isSearching = false;
-      return;
-    }
+    searchResults = [];
+    isSearching = !!query;
+    if (!query) return;
     searchDebounceTimer = setTimeout(async () => {
-      if (!searchQuery.trim() || !rootPath) return;
-      isSearching = true;
       try {
-        searchResults = await searchFiles(rootPath, searchQuery.trim());
+        const matches = await searchFiles(root, query);
+        if (seq === searchSeq) searchResults = matches;
       } catch (err) {
-        console.error('Search error:', err);
-        searchResults = [];
+        if (seq === searchSeq) console.error('Search error:', err);
       } finally {
-        isSearching = false;
+        if (seq === searchSeq) isSearching = false;
       }
     }, 300);
   }
 
   function clearSearch(): void {
+    ++searchSeq;
+    if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
     searchQuery = '';
     searchResults = [];
     isSearching = false;
@@ -256,24 +243,27 @@
     pathHistory = [rootPath];
     historyIndex = 0;
     clearSearch();
-    // Inline async load to avoid reactive re-trigger
+    loadRoot(rootPath);
+  }
+
+  async function loadRoot(path: string): Promise<void> {
+    const seq = ++navigateSeq;
     loading = true;
     error = null;
     entries = [];
-    readDirectory(rootPath).then((result) => {
-      entries = result;
-      loading = false;
-    }).catch((err) => {
-      console.error('[Sidebar] readDirectory error:', err);
-      error = err instanceof Error ? err.message : String(err);
-      entries = [];
-      loading = false;
-    });
+    try {
+      const result = await readDirectory(path);
+      if (seq === navigateSeq) entries = result;
+    } catch (err) {
+      if (seq === navigateSeq) error = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (seq === navigateSeq) loading = false;
+    }
   }
 
-  // Clean up search debounce timer on component destroy
   onDestroy(() => {
-    if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+    ++navigateSeq;
+    clearSearch();
   });
 </script>
 
@@ -300,9 +290,10 @@
     <input
       type="search"
       placeholder="搜索..."
-      bind:value={searchQuery}
+      value={searchQuery}
       bind:this={searchInput}
       on:input={handleSearchInput}
+      on:keydown={(event) => { if (event.key === 'Escape') clearSearch(); }}
     />
     {#if searchQuery}
       <button class="search-clear" on:click={clearSearch} title="Clear search">✕</button>

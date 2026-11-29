@@ -19,8 +19,8 @@
 | 文件 | 说明 |
 |------|------|
 | `Feathermark.exe` | 便携版，直接运行 |
-| `Feathermark_0.1.6_x64-setup.exe` | NSIS 安装版，支持双击 .md 文件打开 |
-| `Feathermark_0.1.6_x64_en-US.msi` | MSI 安装版，适合企业部署 |
+| `Feathermark_<版本号>_x64-setup.exe` | NSIS 安装版，支持双击 .md 文件打开 |
+| `Feathermark_<版本号>_x64_en-US.msi` | MSI 安装版，适合企业部署 |
 
 ---
 
@@ -142,12 +142,12 @@
 
 ## 🛠️ 从源码构建
 
-需要：Node.js 18+、Rust 1.70+、Windows 10/11
+Windows 构建已使用 Node.js 24.16 和 Rust 1.97（MSVC 工具链）验证。
 
 ```bash
 git clone https://github.com/RRokos/feathermark.git
 cd feathermark/mdreader
-npm install
+npm ci
 npm run tauri dev      # 开发模式
 npm run tauri build    # 打包
 ```
@@ -163,12 +163,13 @@ npm run tauri dev      # 开发模式（热重载）
 运行测试：
 
 ```bash
-npm test           # vitest（67 个测试）
+npm test           # Vitest 回归测试
+npm run test:smoke # Markdown 样例冒烟测试
 npm run check      # svelte-check（类型检查）
 npm run build      # 前端生产构建
 ```
 
-以上三个命令在每次 push 时由 GitHub Actions 自动运行（`.github/workflows/ci.yml`）。
+推送到 main 或向 main 提交拉取请求时，GitHub Actions 会运行以上检查（`.github/workflows/ci.yml`）。
 
 ---
 

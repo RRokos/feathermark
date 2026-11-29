@@ -12,7 +12,7 @@
   import {
     documentState, theme, recentFiles, recentVaults, uiScale,
     UI_SCALE_STEP, normalizeUiScale,
-    setDocument, setLoading, setError, clearDocument, addToRecentFiles,
+    setDocument, setLoading, setError, clearDocument,
     removeRecentFile,
     addToRecentVaults, clearAllRecents
   } from '$lib/stores/document.js';
@@ -20,9 +20,12 @@
     tabsEnabled, activeTab,
     addTab, clearTabs
   } from '$lib/stores/tabs.js';
-  import { openFile, watchFile, openInEditor, listMarkdownFiles } from '$lib/services/file.js';
+  import { openFile, watchFile, unwatchFile, getDirectory, openInEditor, listMarkdownFiles } from '$lib/services/file.js';
 
-  let errorMessage: string = '';
+  import { isMissingFile, readWikiPage } from '$lib/services/navigation.js';
+  import { headingSlug, parseFrontmatter } from '$lib/parser/markdown.js';
+
+  let retryLoad: (() => Promise<void>) | null = null;
   let sidebarRoot: string = '';
   let fileModifiedExternally: boolean = false;
   let sidebarRef: any = null;
@@ -33,28 +36,39 @@
   let lastZoomWheelAt: number = 0;
 
   function handleSettingsChanged(): void {
+    if ($tabsEnabled && !$activeTab && $documentState.status === 'ready') {
+      addTab($documentState.filePath, $documentState.content, $documentState.frontmatter);
+    } else if (!$tabsEnabled) {
+      clearTabs();
+    }
     renderKey++;
   }
 
-  // Reactive: get display content from active tab or documentState
-  $: displayContent = $tabsEnabled && $activeTab
-    ? $activeTab.content
-    : $documentState.content;
-  $: displayFilePath = $tabsEnabled && $activeTab
-    ? $activeTab.filePath
-    : ($documentState.filePath || '');
-  $: displayStatus = $tabsEnabled
-    ? ($activeTab ? 'ready' : $documentState.status)
-    : $documentState.status;
-  $: displayTitle = $tabsEnabled && $activeTab
-    ? $activeTab.title
-    : ($documentState.title || 'Feathermark');
+  $: displayContent = $documentState.content;
+  $: displayFilePath = $documentState.filePath || '';
+  $: displayStatus = $documentState.status;
+  $: displayTitle = $documentState.title || 'Feathermark';
+  let watchedPath = '';
+  let watcherUpdate = Promise.resolve();
+  $: updateWatch(displayStatus === 'ready' ? displayFilePath : '');
+
+  function updateWatch(path: string): void {
+    if (watchedPath === path) return;
+    watchedPath = path;
+    fileModifiedExternally = false;
+    watcherUpdate = watcherUpdate.then(async () => {
+      if (path !== watchedPath) return;
+      if (path) await watchFile(path);
+      else await unwatchFile();
+    }).catch(err => console.warn('Unable to update file watcher:', err));
+  }
+
   $: if (typeof window !== 'undefined') {
     applyUiScale($uiScale);
   }
 
   async function handleOpenInEditor(): Promise<void> {
-    const path = $tabsEnabled && $activeTab ? $activeTab.filePath : $documentState.filePath;
+    const path = displayStatus === 'ready' && displayFilePath;
     if (path) {
       try {
         await openInEditor(path);
@@ -65,92 +79,38 @@
   }
 
   let loadFileSeq = 0;
+  type WikiSource = { directory: string; root: string; index: Promise<Array<{name:string; path:string}>> };
 
-  async function loadFile(filePath: string, anchor: string | null = null): Promise<void> {
-    if (!filePath) return;
+  async function loadFile(path: string, anchor: string | null = null, wiki?: WikiSource): Promise<void> {
+    if (!path) return;
     const seq = ++loadFileSeq;
-    let cleanPath: string = filePath;
-    let scrollAnchor: string | null = anchor;
-
-    if (filePath.includes('#')) {
-      const parts: string[] = filePath.split('#');
-      cleanPath = parts[0];
-      scrollAnchor = parts.slice(1).join('#') || null;
-    }
-
-    // Backend handles relative path resolution via current_dir()
-    let absolutePath: string = cleanPath;
-
-    setLoading(absolutePath);
-    errorMessage = '';
-
+    retryLoad = () => loadFile(path, anchor, wiki);
+    setLoading(path);
     try {
-      const result: { content: string; path: string } = await openFile(absolutePath);
-      if (seq !== loadFileSeq) return; // stale load, discard
-
-      // Always update documentState so status stays in sync
-      setDocument(result.path, result.content);
-      if ($tabsEnabled) {
-        addTab(result.path, result.content);
-      }
-
+      const result = wiki
+        ? await readWikiPage(path, wiki.directory, wiki.root, wiki.index, openFile)
+        : await openFile(path);
+      if (seq !== loadFileSeq) return;
+      const { frontmatter } = parseFrontmatter(result.content);
+      setDocument(result.path, result.content, frontmatter);
+      if ($tabsEnabled) addTab(result.path, result.content, frontmatter);
       fileModifiedExternally = false;
-      if (scrollAnchor) scrollToAnchor(scrollAnchor);
-
-      // Watch file separately — failure should not block display
-      watchFile(result.path).catch((watchErr: unknown) => {
-        console.warn('Failed to watch file:', watchErr);
-      });
-    } catch (err: unknown) {
-      const errStr = String(err);
-      const isNotFound = errStr.includes('not found') || errStr.includes('File not found') || errStr.includes('找不到');
-
-      if (!isNotFound) {
-        // Permission / encoding / IO error — show raw message, don't remove from recents
-        console.error('Failed to load file:', err);
-        errorMessage = errStr;
-        setError(absolutePath, errorMessage);
-        return;
+      if (anchor) {
+        await tick();
+        if (seq === loadFileSeq) scrollToAnchor(anchor);
       }
-
-      // File not found — try vault-wide wikilink resolution
-      const rawFileName = cleanPath.replace(/\\/g, '/').split('/').pop()?.replace(/\.md$/, '') || '';
-      const fileName = decodeURIComponent(rawFileName);
-      const currentFile = $tabsEnabled && $activeTab ? $activeTab.filePath : ($documentState.filePath || '');
-      const resolved = resolveWikilink(fileName, currentFile);
-
-      if (resolved && resolved !== absolutePath) {
-        try {
-          const result2 = await openFile(resolved);
-          if (seq !== loadFileSeq) return;
-
-          setDocument(result2.path, result2.content);
-          if ($tabsEnabled) {
-            addTab(result2.path, result2.content);
-          }
-
-          fileModifiedExternally = false;
-          removeRecentFile(absolutePath);
-          if (scrollAnchor) scrollToAnchor(scrollAnchor);
-
-          watchFile(result2.path).catch((watchErr: unknown) => {
-            console.warn('Failed to watch file:', watchErr);
-          });
-          return;
-        } catch (resolveErr) {
-          console.warn('Wikilink resolution also failed:', resolveErr);
-        }
-      }
-
-      // Not found anywhere — remove stale entry
-      console.error('File not found, removing from recent:', absolutePath);
-      removeRecentFile(absolutePath);
-      const displayName = fileName
-        ? `${fileName}.md`
-        : cleanPath.replace(/\\/g, '/').split('/').pop() || cleanPath;
-      errorMessage = `${displayName} 已不存在（可能被移动或删除），已从最近文件中移除`;
-      setError(absolutePath, errorMessage);
+    } catch (error) {
+      if (seq !== loadFileSeq) return;
+      if (!wiki && isMissingFile(error)) removeRecentFile(path);
+      setError(path, error instanceof Error ? error.message : String(error));
     }
+  }
+
+  function showSelectedTab(): void {
+    ++loadFileSeq;
+    retryLoad = null;
+    if ($activeTab) setDocument($activeTab.filePath, $activeTab.content, $activeTab.frontmatter);
+    else clearDocument();
   }
 
   function getFolderName(folderPath: string): string {
@@ -159,17 +119,9 @@
   }
 
   function scrollToAnchor(anchor: string): void {
-    setTimeout(() => {
-      try {
-        const heading: Element | null = document.getElementById(anchor) ||
-          document.querySelector(`[id="${CSS.escape(anchor)}"]`);
-        if (heading) {
-          heading.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }
-      } catch {
-        // Invalid anchor characters — silently ignore
-      }
-    }, 150);
+    const view = document.querySelector('.markdown-view');
+    const heading = document.getElementById(anchor) || document.getElementById(headingSlug(anchor));
+    if (heading && view?.contains(heading)) heading.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
   function toggleTheme(): void {
@@ -199,8 +151,10 @@
   }
 
   function goHome(): void {
+    ++loadFileSeq;
+    retryLoad = null;
     clearDocument();
-    if ($tabsEnabled) clearTabs();
+    clearTabs();
   }
 
   async function selectVaultFolder(): Promise<void> {
@@ -214,53 +168,22 @@
     }
   }
 
-  async function openVault(vaultPath: string): Promise<void> {
-    sidebarRoot = '';
-    await tick();
+  let vaultIndex: Promise<Array<{name: string; path: string}>> = Promise.resolve([]);
+
+  function openVault(vaultPath: string): void {
     sidebarRoot = vaultPath;
-    indexVaultFiles(sidebarRoot).catch(err => console.error('Failed to index vault files:', err));
+    vaultIndex = listMarkdownFiles(vaultPath).catch(err => {
+      console.warn('Failed to index vault files:', err);
+      return [];
+    });
     addToRecentVaults(vaultPath);
   }
 
-  /** Cache of all .md files in the vault for wikilink resolution */
-  let vaultFiles: Array<{name: string; path: string}> = [];
-
-  /** Rebuild vault file index when sidebarRoot changes */
-  async function indexVaultFiles(root: string): Promise<void> {
-    if (!root) { vaultFiles = []; return; }
-    try {
-      vaultFiles = await listMarkdownFiles(root);
-    } catch {
-      vaultFiles = [];
-    }
-  }
-
-  /**
-   * Resolve a wikilink page name to a full file path.
-   * Search order: same directory → vault-wide by filename match.
-   */
-  function resolveWikilink(pageName: string, currentFilePath: string): string | null {
-    const decoded = decodeURIComponent(pageName);
-    const basePath = currentFilePath.replace(/\\/g, '/').split('/').slice(0, -1).join('/');
-
-    // 1. Try same directory
-    const sameDirPath = `${basePath}/${decoded}.md`;
-    const sameDirMatch = vaultFiles.find(f => f.path.replace(/\\/g, '/') === sameDirPath);
-    if (sameDirMatch) return sameDirMatch.path;
-
-    // 2. Search vault by filename (case-insensitive)
-    const targetName = decoded.toLowerCase();
-    const match = vaultFiles.find(f => {
-      const fname = f.name.replace(/\.md$/i, '').toLowerCase();
-      return fname === targetName;
-    });
-    if (match) return match.path;
-
-    return null;
-  }
-
-  function handleNavigate(event: CustomEvent<{ path: string; anchor?: string | null }>): void {
-    loadFile(event.detail.path, event.detail.anchor || null);
+  function handleNavigate(event: CustomEvent<{ path: string; anchor: string | null; wiki: boolean; source: string }>): void {
+    const { path, anchor, wiki, source } = event.detail;
+    loadFile(path, anchor, wiki ? {
+      directory: getDirectory(source), root: sidebarRoot, index: vaultIndex
+    } : undefined);
   }
 
   function handleSidebarNavigate(event: CustomEvent<{ path: string }>): void {
@@ -356,7 +279,12 @@
   }
 
   onMount((): (() => void) => {
-    let cleanups: Array<() => void> = [];
+    const cleanups: Array<() => void> = [];
+    let mounted = true;
+    function keepListener(unlisten: () => void) {
+      if (mounted) cleanups.push(unlisten);
+      else unlisten();
+    }
 
     // Global error boundary — prevent white screen on unhandled exceptions
     const errorHandler = (event: ErrorEvent) => {
@@ -382,22 +310,16 @@
       // New window — load the file and clean up
       localStorage.removeItem(storageKey);
       console.log('Loading window file:', windowFile);
-      loadFile(windowFile).catch((err: unknown) => {
-        console.error('[new-window] Failed to load file:', err);
-        setError(windowFile, String(err));
-      });
+      loadFile(windowFile);
     } else if ((window as any).__FEATHERMARK_FILE__) {
       // Fallback: initialization_script injection (for single-instance / CLI opens)
       const injectedFile = (window as any).__FEATHERMARK_FILE__ as string;
       console.log('Loading injected file:', injectedFile);
-      loadFile(injectedFile).catch((err: unknown) => {
-        console.error('[new-window] Failed to load file:', err);
-        setError(injectedFile, String(err));
-      });
-    } else {
+      loadFile(injectedFile);
+    } else if (myLabel === 'main') {
       // Main window — check for cold-start pending file
       invoke<string | null>('get_pending_file_path').then((pendingPath: string | null) => {
-        if (pendingPath) {
+        if (pendingPath && mounted && loadFileSeq === 0) {
           console.log('Loading pending file from cold start:', pendingPath);
           loadFile(pendingPath);
         }
@@ -409,18 +331,20 @@
     listen<string>('open-file', async (event) => {
       console.log('Open file event received:', event.payload);
       await loadFile(event.payload);
-    }).then(unlisten => cleanups.push(unlisten));
+    }, { target: myLabel }).then(keepListener);
 
     listen<string>('file-changed', async (event) => {
       console.log('File changed externally:', event.payload);
       const changedPath = event.payload.replace(/\\/g, '/');
-      const activeFilePath = ($tabsEnabled && $activeTab ? $activeTab.filePath : $documentState.filePath || '').replace(/\\/g, '/');
-      if (changedPath === activeFilePath) {
+      if (displayStatus === 'ready' && changedPath === displayFilePath.replace(/\\/g, '/')) {
         fileModifiedExternally = true;
       }
-    }).then(unlisten => cleanups.push(unlisten));
+    }, { target: myLabel }).then(keepListener);
 
     return () => {
+      mounted = false;
+      ++loadFileSeq;
+      updateWatch('');
       for (const cleanup of cleanups) cleanup();
     };
   });
@@ -438,7 +362,7 @@
     {/if}
     <div class="header-inner">
       <div class="title">
-        {#if displayStatus === 'ready'}
+        {#if displayStatus !== 'idle'}
           <button class="header-btn" on:click={goHome} title="Back to home">
             ←
           </button>
@@ -471,7 +395,7 @@
 
     <div class="main-area">
       {#if $tabsEnabled}
-        <TabBar />
+        <TabBar on:select={showSelectedTab} />
       {/if}
 
       {#if showFindBar}
@@ -499,15 +423,15 @@
         {:else if displayStatus === 'error'}
           <div class="error">
             <h2>Error Loading Document</h2>
-            <p>{errorMessage || $documentState.error}</p>
-            {#if displayFilePath}
-              <button on:click={() => loadFile(displayFilePath)}>Retry</button>
+            <p>{$documentState.error}</p>
+            {#if retryLoad}
+              <button on:click={retryLoad}>Retry</button>
             {/if}
           </div>
-        {:else if displayStatus === 'ready' && displayContent}
+        {:else if displayStatus === 'ready'}
           {#key renderKey}
             <MarkdownView
-              content={displayContent}
+              content={displayContent ?? ''}
               filePath={displayFilePath}
               isDark={$theme === 'dark'}
               vaultRoot={sidebarRoot}

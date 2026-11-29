@@ -26,7 +26,7 @@
 - 🔗 **Vault-wide wikilink resolution** — Click `[[any page]]` and it finds the file anywhere in your vault (supports `.md` and `.markdown`)
 - 🔎 **In-document search** — Ctrl+F to find text within the current document
 - 🔒 **Secure** — DOMPurify HTML sanitization, SVG security toggle, CSP enforced, 45+ event handler blocklist
-- 🧪 **Tested** — 67 Vitest unit tests + GitHub Actions CI on every push
+- 🧪 **Tested** — Vitest regression tests and Markdown sample checks run in GitHub Actions
 
 ## 📦 Install
 
@@ -34,8 +34,8 @@ Download from [Releases](../../releases):
 
 | File | Description |
 |------|-------------|
-| `Feathermark_0.1.6_x64-setup.exe` | NSIS installer — supports double-click `.md` file association |
-| `Feathermark_0.1.6_x64_en-US.msi` | MSI installer for managed deployments |
+| `Feathermark_<version>_x64-setup.exe` | NSIS installer with double-click support for `.md` files |
+| `Feathermark_<version>_x64_en-US.msi` | MSI installer for managed deployments |
 | `Feathermark.exe` | Portable — run directly, no install needed |
 
 ## ✨ Supported syntax
@@ -68,12 +68,12 @@ The settings modal is scrollable so every option stays reachable on smaller view
 
 ## 🛠️ Build from Source
 
-**Prerequisites:** Node.js 18+, Rust 1.70+, Windows 10/11
+The Windows build has been verified with Node.js 24.16 and Rust 1.97 (MSVC toolchain).
 
 ```bash
 git clone https://github.com/RRokos/feathermark.git
 cd feathermark/mdreader
-npm install
+npm ci
 npm run tauri build
 ```
 
@@ -88,12 +88,13 @@ npm run tauri dev      # dev mode with hot reload
 Run the test suite locally:
 
 ```bash
-npm test           # vitest (67 tests)
+npm test           # Vitest regression tests
+npm run test:smoke # Markdown sample checks
 npm run check      # svelte-check (type checking)
 npm run build      # frontend production build
 ```
 
-The same three commands run on every push via GitHub Actions (`.github/workflows/ci.yml`).
+GitHub Actions runs these checks on pushes and pull requests to main (`.github/workflows/ci.yml`).
 
 ## 🏗️ Tech Stack
 

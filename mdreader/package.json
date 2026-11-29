@@ -1,6 +1,6 @@
 {
   "name": "feathermark",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "A lightweight Markdown reader with Obsidian-compatible syntax support",
   "type": "module",
   "scripts": {
@@ -10,6 +10,7 @@
     "check": "svelte-kit sync && svelte-check --tsconfig ./jsconfig.json",
     "check:watch": "svelte-kit sync && svelte-check --tsconfig ./jsconfig.json --watch",
     "test": "vitest run",
+    "test:smoke": "node tests/full-chain-check.mjs",
     "test:watch": "vitest",
     "tauri": "tauri"
   },
@@ -23,7 +24,8 @@
     "katex": "^0.17.0",
     "markdown-it": "^14.2.0",
     "markdown-it-task-lists": "^2.1.1",
-    "mermaid": "11.4.1"
+    "mermaid": "11.4.1",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@sveltejs/adapter-static": "^3.0.6",
@@ -32,6 +34,7 @@
     "@tauri-apps/cli": "^2",
     "@types/dompurify": "^3.0.5",
     "@types/node": "^25.9.1",
+    "jsdom": "^26.1.0",
     "svelte": "^5.0.0",
     "svelte-check": "^4.0.0",
     "typescript": "~5.6.2",

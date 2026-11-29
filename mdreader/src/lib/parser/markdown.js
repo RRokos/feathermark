@@ -1,6 +1,8 @@
 import MarkdownIt from 'markdown-it';
+import { HTML_TAG_RE } from 'markdown-it/lib/common/html_re.mjs';
 import taskLists from 'markdown-it-task-lists';
 import hljs from 'highlight.js';
+import { parse as parseYaml } from 'yaml';
 
 /**
  * @type {MarkdownIt}
@@ -37,7 +39,7 @@ md.use(taskLists, { enabled: true, label: true });
 const WIKILINK_REGEX = /\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g;
 
 // Callout regex: > [!note] or > [!note] Title or > [!note]+ or > [!note]-
-const CALLOUT_REGEX = /^>\s*\[!(\w+)\]([+-])?\s*(.*)$/;
+const CALLOUT_REGEX = /^\[!(\w+)\][+-]?\s*(.*)$/;
 
 // Footnote regex: [^1] or [^note]
 const FOOTNOTE_REF_REGEX = /\[\^([^\]]+)\]/g;
@@ -175,11 +177,9 @@ function parseImageEmbedMeta(meta) {
 
 /**
  * @param {string} content
- * @param {Set<string>} embedChain
  * @returns {string}
  */
-export function preprocessEmbeds(content, embedChain) {
-  if (!embedChain) embedChain = new Set();
+export function preprocessEmbeds(content) {
 
   const lines = content.replace(/\r/g, '').split('\n');
   const result = [];
@@ -203,15 +203,6 @@ export function preprocessEmbeds(content, embedChain) {
         const height = imageMeta.height ? ` height="${imageMeta.height}"` : '';
         return `<div class="embed-image"><img src="${safePath}" alt="${alt}"${width}${height} /></div>`;
       }
-
-      // Normalize path for cycle detection
-      const normalizedPath = target.replace(/\\/g, '/');
-      if (embedChain.has(normalizedPath)) {
-        return `<div class="embed-error">Circular embed detected: ${escapeHtml(target)}</div>`;
-      }
-
-      // Mark this file as being embedded
-      embedChain.add(normalizedPath);
 
       const safePath = escapeHtml(target);
 
@@ -324,126 +315,43 @@ const CALLOUT_ICONS = {
 export function preprocessCallouts(content) {
   const lines = content.replace(/\r/g, '').split('\n');
   const result = [];
-  let inCallout = false;
-  let calloutType = '';
-  let calloutDepth = 0;
+  let depth = 0;
   let fenceState = { open: false, char: '', count: 0 };
-  // Track code blocks INSIDE callouts separately — the '> ' prefix
-  // breaks fence detection on the raw line, so we track
-  // fences on the stripped line within callout context.
-  let calloutFenceState = { open: false, char: '', count: 0 };
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
+  for (const line of lines) {
+    const prefix = line.match(/^(?:> ?)+/)?.[0] || '';
+    const quoteDepth = (prefix.match(/>/g) || []).length;
+    const inner = line.slice(prefix.length);
+    while (depth > quoteDepth) {
+      result.push('\n</div></div>\n');
+      depth--;
+      fenceState = { open: false, char: '', count: 0 };
+    }
 
-    // ── Outside callout ─────────────────────────────────────────────
-    if (!inCallout) {
-      // Track fenced code blocks — don't process callout syntax inside them
-      const { fence, state } = detectFence(line, fenceState);
-      if (fence) { fenceState = state; result.push(line); continue; }
-
-      if (fenceState.open) {
-        // Inside a code block — pass through unchanged
-        result.push(line);
-        continue;
-      }
-
-      // Not in a code block — check for callout start
-      const calloutMatch = line.match(CALLOUT_REGEX);
-      if (calloutMatch) {
-        inCallout = true;
-        calloutType = calloutMatch[1].toLowerCase();
-        const title = calloutMatch[3] || calloutType;
-        calloutDepth = 1;
-        calloutFenceState = { open: false, char: '', count: 0 };
-        const icon = CALLOUT_ICONS[calloutType] || 'ℹ️';
-        result.push(`<div class="callout callout-${calloutType}">`);
-        result.push(`<div class="callout-title"><span class="callout-icon">${icon}</span> ${title}</div>`);
-        result.push(`<div class="callout-content">\n`);
-      } else {
-        result.push(line);
-      }
+    // Strip just the levels used by active callouts. Ordinary blockquotes
+    // inside a callout retain their Markdown syntax.
+    const body = depth ? line.replace(new RegExp('^(?:> ?){' + depth + '}'), '') : line;
+    const { fence, state } = detectFence(body, fenceState);
+    fenceState = state;
+    const header = !fence && !state.open && quoteDepth > 0 && quoteDepth <= depth + 1
+      ? inner.match(CALLOUT_REGEX) : null;
+    if (!header) {
+      result.push(body);
       continue;
     }
 
-    // ── Inside callout ──────────────────────────────────────────────
-
-    // Count blockquote nesting level (> = 1, > > = 2, etc.)
-    let nestingLevel = 0;
-    let tempLine = line;
-    while (tempLine.startsWith('> ')) {
-      nestingLevel++;
-      tempLine = tempLine.substring(2);
-    }
-    if (tempLine.startsWith('>')) {
-      nestingLevel++;
-      tempLine = tempLine.substring(1);
-    }
-
-    // If nesting level dropped, close inner callouts to match
-    // e.g. was at depth 2, now at level 1 → close 1 inner callout
-    if (nestingLevel > 0 && nestingLevel < calloutDepth && calloutDepth > 1) {
-      const toClose = calloutDepth - nestingLevel;
-      for (let d = 0; d < toClose; d++) {
-        result.push('\n</div></div>');
-        calloutDepth--;
-      }
-    }
-
-    // Strip '> ' prefix for lines that have it
-    const stripped = line.startsWith('> ') ? line.substring(2)
-                    : line.startsWith('>') ? line.substring(1)
-                    : null;
-
-    // Check for code fence on the stripped line (handles ``` and ~~~ inside callouts)
-    if (stripped !== null) {
-      const { fence, state } = detectFence(stripped, calloutFenceState);
-      if (fence) { calloutFenceState = state; result.push(stripped); continue; }
-    }
-
-    // Inside a code block within the callout — pass stripped line through
-    if (calloutFenceState.open) {
-      if (stripped !== null) {
-        result.push(stripped);
-      } else {
-        result.push(line);
-      }
-      continue;
-    }
-
-    // Check for nested callout (only if line starts with '> ')
-    const nestedMatch = line.match(/^>\s*\[!(\w+)\]([+-])?\s*(.*)$/);
-    if (nestedMatch && line.startsWith('> ') && nestingLevel <= calloutDepth) {
-      const nestedType = nestedMatch[1].toLowerCase();
-      const nestedTitle = nestedMatch[3] || nestedType;
-      const nestedIcon = CALLOUT_ICONS[nestedType] || 'ℹ️';
-      calloutDepth++;
-      result.push(`<div class="callout callout-${nestedType}">`);
-      result.push(`<div class="callout-title"><span class="callout-icon">${nestedIcon}</span> ${nestedTitle}</div>`);
-      result.push(`<div class="callout-content">`);
-    } else if (stripped !== null) {
-      // Regular callout content line
-      result.push(stripped);
-    } else if (line.trim() === '') {
-      // Empty line (not starting with '>') ends the callout — matches Obsidian behavior
-      for (let d = 0; d < calloutDepth; d++) result.push('\n</div></div>');
-      inCallout = false;
-      calloutDepth = 0;
-      calloutFenceState = { open: false, char: '', count: 0 };
-      result.push(line);
-    } else {
-      // Non-empty line without '> ' prefix ends the callout
-      for (let d = 0; d < calloutDepth; d++) result.push('\n</div></div>');
-      inCallout = false;
-      calloutDepth = 0;
-      calloutFenceState = { open: false, char: '', count: 0 };
-      result.push(line);
-    }
+    if (quoteDepth === depth) result.push('\n</div></div>\n');
+    depth = quoteDepth;
+    const type = header[1].toLowerCase();
+    const title = header[2] || type;
+    const icon = CALLOUT_ICONS[type] || 'ℹ️';
+    result.push(
+      '\n<div class="callout callout-' + type + '">',
+      '<div class="callout-title"><span class="callout-icon">' + icon + '</span> ' + md.renderInline(title) + '</div>',
+      '<div class="callout-content">\n'
+    );
   }
-
-  if (inCallout) {
-    for (let d = 0; d < calloutDepth; d++) result.push('\n</div></div>');
-  }
+  while (depth-- > 0) result.push('\n</div></div>\n');
 
   return result.join('\n');
 }
@@ -467,12 +375,11 @@ export function preprocessWikilinks(content) {
       if (idx % 2 === 1) return part; // inline code — pass through
       return part.replace(WIKILINK_REGEX, (match, page, alias) => {
         const displayText = alias || page;
-        const parts = page.split('#');
-        const pageName = parts[0];
-        const heading = parts[1] || '';
-
+        const [pageName, ...headingParts] = page.split('#');
+        const heading = headingParts.join('#');
         const encodedPage = pageName.split('/').map(s => encodeURIComponent(s)).join('/');
-        const linkPath = heading ? `/vault/${encodedPage}#${encodeURIComponent(heading)}` : `/vault/${encodedPage}`;
+        const fragment = heading ? '#' + encodeURIComponent(headingSlug(heading)) : '';
+        const linkPath = (pageName ? '/vault/' + encodedPage : '') + fragment;
 
         return `[${displayText}](${linkPath})`;
       });
@@ -561,7 +468,7 @@ export function preprocessFootnotes(content) {
         if (footnoteDefs.has(id)) {
           footnoteRefs.set(id, true);
           const safeId = escapeHtml(id);
-          return `<sup class="footnote-ref" data-footnote-id="${safeId}">[${safeId}]</sup>`;
+          return `<sup class="footnote-ref" data-footnote-id="${safeId}"><a href="#footnote-${encodeURIComponent(id)}">[${safeId}]</a></sup>`;
         }
         return match;
       });
@@ -600,105 +507,169 @@ export function preprocessFootnotes(content) {
  * @returns {{frontmatter: object|null, body: string}}
  */
 export function parseFrontmatter(content) {
-  const normalized = content.replace(/\r/g, '');
-  const frontmatterRegex = /^---\n([\s\S]*?)\n---\n/;
-  const match = normalized.match(frontmatterRegex);
+  const match = content.match(/^\uFEFF?---[ \t]*\r?\n([\s\S]*?)^---[ \t]*(?:\r?\n|$)/m);
+  if (match?.index !== 0) return { frontmatter: null, body: content };
 
-  if (!match) {
+  try {
+    // Keep scalar values (including dates and numeric titles) as written.
+    const fields = parseYaml(match[1], { schema: 'failsafe' });
+    if (fields !== null && (typeof fields !== 'object' || Array.isArray(fields))) {
+      return { frontmatter: null, body: content };
+    }
+    return { frontmatter: fields, body: content.slice(match[0].length) };
+  } catch {
+    // Preserve malformed metadata in the document so the reader can see it.
     return { frontmatter: null, body: content };
   }
+}
 
-  const frontmatterStr = match[1];
-  const body = normalized.slice(match[0].length);
+/**
+ * @param {string} text
+ * @returns {string}
+ */
+export function headingSlug(text) {
+  return text.normalize('NFC').trim().toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}\s_-]/gu, '').replace(/\s+/g, '-') || 'section';
+}
 
-  /** @type {Record<string, any>} */
-  const frontmatter = {};
-  const lines = frontmatterStr.replace(/\r/g, '').split('\n');
-
-  for (const line of lines) {
-    const colonIndex = line.indexOf(':');
-    if (colonIndex > 0) {
-      const key = line.slice(0, colonIndex).trim();
-      /** @type {string} */
-      let value = line.slice(colonIndex + 1).trim();
-
-      if (value.startsWith('[') && value.endsWith(']')) {
-        const arr = value.slice(1, -1).split(',').map(/** @param {string} v */ v => v.trim());
-        value = arr.join(',');
-      }
-
-      frontmatter[key] = value;
-    }
+md.core.ruler.after('inline', 'heading_ids', (state) => {
+  const used = new Set();
+  for (let i = 0; i < state.tokens.length; i++) {
+    const token = state.tokens[i];
+    if (token.type !== 'heading_open') continue;
+    const children = state.tokens[i + 1].children || [];
+    const text = children.filter(part => part.type !== 'html_inline').map(part => part.content).join('');
+    const base = headingSlug(text);
+    let id = base;
+    let suffix = 1;
+    while (used.has(id)) id = base + '-' + suffix++;
+    token.attrSet('id', id);
+    used.add(id);
   }
+});
 
-  return { frontmatter, body };
+// Markdown-it consumes code spans, escapes, and HTML attributes with their own
+// rules. Only ordinary inline content at the current cursor can start math.
+const inlineMath = /\$(?![\s$])((?:\\[^\n]|[^\\$\x60\n])+?)\$(?![\d$])/y;
+const displayMath = /\$\$((?:\\[\s\S]|[^\\$]|\$(?!\$))+?)\$\$/y;
+function mathAt(text, pos) {
+  const display = text.startsWith('$$', pos);
+  const pattern = display ? displayMath : inlineMath;
+  pattern.lastIndex = pos;
+  const match = pattern.exec(text);
+  if (!match || (!display && /\s$/.test(match[1]))) return null;
+  // An unmatched price before HTML must not consume its opening dollar.
+  if (!display && /^\d[\d,.]*[\s:;!?]/.test(match[1]) &&
+      /<[a-z][\w-]*(?:\s+[\w:-]+\s*=|\s*\/?>)/i.test(match[1])) return null;
+  return { source: match[0], body: match[1], display, end: pattern.lastIndex };
 }
 
-/**
- * Protect math expressions from markdown-it.
- * markdown-it treats \{ \} etc. as CommonMark backslash escapes and strips
- * the backslash, which breaks LaTeX like \left\{ ... \right\}.
- * We replace $...$ / $$...$$ with placeholders before md.render(), then
- * restore them afterwards.
- * @param {string} content
- * @returns {{ text: string, mathBlocks: string[] }}
- */
-function shieldMath(content) {
-  /** @type {string[]} */
-  const mathBlocks = [];
-  const BLOCK_MATH = /\$\$([\s\S]*?)\$\$/g;
-  const INLINE_MATH = /(?<!\$)\$(?!\$)(.+?)\$(?!\$)/g;
+md.inline.ruler.before('escape', 'math', (state, silent) => {
+  if (state.src[state.pos] !== '$') return false;
+  const math = mathAt(state.src, state.pos);
+  if (!math || math.end > state.posMax) return false;
+  if (!silent) state.push(math.display ? 'math_display_inline' : 'math_inline', 'span', 0).content = math.body;
+  state.pos = math.end;
+  return true;
+});
 
-  // First shield block math ($$...$$) — order matters
-  // NOTE: Use \x01 (SOH) instead of \x00 (NUL) because markdown-it replaces
-  // NUL bytes with U+FFFD per CommonMark spec, breaking unshieldMath().
-  let shielded = content.replace(BLOCK_MATH, (match) => {
-    const idx = mathBlocks.length;
-    mathBlocks.push(match);
-    return `\x01MATH${idx}\x01`;
-  });
-
-  // Then shield inline math ($...$)
-  shielded = shielded.replace(INLINE_MATH, (match) => {
-    const idx = mathBlocks.length;
-    mathBlocks.push(match);
-    return `\x01MATH${idx}\x01`;
-  });
-
-  return { text: shielded, mathBlocks };
+function mapMath(text, replace) {
+  let output = '';
+  let start = 0;
+  let cursor = 0;
+  while ((cursor = text.indexOf('$', cursor)) !== -1) {
+    let slash = cursor;
+    while (slash > 0 && text[slash - 1] === '\\') slash--;
+    const match = (cursor - slash) % 2 === 0 && mathAt(text, cursor);
+    if (!match) { cursor++; continue; }
+    output += text.slice(start, cursor) + replace(match);
+    start = cursor = match.end;
+  }
+  return output + text.slice(start);
 }
 
-/**
- * Restore shielded math expressions after markdown-it rendering.
- * The placeholders survive md.render() because they contain no markdown syntax.
- * @param {string} html
- * @param {string[]} mathBlocks
- * @returns {string}
- */
-function unshieldMath(html, mathBlocks) {
-  return html.replace(/\x01MATH(\d+)\x01/g, (_, idx) => {
-    return mathBlocks[Number(idx)];
-  });
-}
+// GFM splits table cells before inline rules run. Hide only pipes belonging to
+// formulas, then restore their exact spelling before inline parsing/highlighting.
+md.core.ruler.before('block', 'math_table_pipes', (state) => {
+  if (!state.src.includes('$') || !state.src.includes('|')) return;
+  let marker = 'FEATHERMARKMATHPIPE';
+  while (state.src.includes(marker)) marker += '_';
+  state.env.mathPipeMarker = marker;
+  state.src = state.src.split('\n').map(line => line.includes('|')
+    ? mapMath(line, match => match.source.replaceAll('|', marker)) : line).join('\n');
+});
 
-/**
- * Escape HTML-special characters inside math expressions so DOMPurify
- * doesn't strip them (e.g. "$-1 < x < 1$" — the "< x <" looks like an
- * HTML tag to the sanitizer).
- * After DOMPurify the entities survive; the browser decodes them back via
- * innerHTML, and KaTeX reads the correct characters from textContent.
- * @param {string} html
- * @returns {string}
- */
-function escapeMathHtml(html) {
-  return html.replace(/(\$\$?)([\s\S]*?)\1/g, (match, delim, body) => {
-    const escaped = body
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;');
-    return delim + escaped + delim;
-  });
-}
+md.core.ruler.before('inline', 'restore_math_pipes', (state) => {
+  const marker = state.env.mathPipeMarker;
+  if (!marker) return;
+  for (const token of state.tokens) {
+    token.content = token.content.replaceAll(marker, '|');
+    token.info = token.info.replaceAll(marker, '|');
+  }
+  for (const reference of Object.values(state.env.references || {})) {
+    reference.href = reference.href.replaceAll(marker, '|');
+    reference.title = reference.title.replaceAll(marker, '|');
+  }
+  delete state.env.mathPipeMarker;
+});
+
+// A display formula may span paragraphs, including blank lines in aligned
+// equations. Read through the closing delimiter within this Markdown block.
+md.block.ruler.before('fence', 'math_display', (state, start, end, silent) => {
+  if (state.sCount[start] - state.blkIndent >= 4) return false;
+  const line = state.src.slice(state.bMarks[start] + state.tShift[start], state.eMarks[start]).trimEnd();
+  if (!line.startsWith('$$') || line.indexOf('$$', 2) >= 0) return false;
+  let close = start + 1;
+  let last = '';
+  while (close < end) {
+    const row = state.src.slice(state.bMarks[close] + state.tShift[close], state.eMarks[close]);
+    if (row && state.sCount[close] < state.blkIndent) return false;
+    if (/(?<!\\)\$\$\s*$/.test(row)) {
+      last = row.trimEnd().slice(0, -2);
+      break;
+    }
+    close++;
+  }
+  if (close === end) return false;
+  if (!silent) {
+    const token = state.push('math_display', 'div', 0);
+    token.content = [line.slice(2), state.getLines(start + 1, close, state.blkIndent, false), last]
+      .join('\n').trim();
+    token.map = [start, close + 1];
+    state.line = close + 1;
+  }
+  return true;
+}, { alt: ['paragraph', 'reference', 'blockquote', 'list'] });
+
+md.renderer.rules.math_inline = (tokens, i) =>
+  '<span class="math-inline">' + md.utils.escapeHtml(tokens[i].content) + '</span>';
+md.renderer.rules.math_display_inline = (tokens, i) =>
+  '<span class="math-display">' + md.utils.escapeHtml(tokens[i].content) + '</span>';
+md.renderer.rules.math_display = (tokens, i) =>
+  '<div class="math-display">' + md.utils.escapeHtml(tokens[i].content) + '</div>\n';
+
+// Markdown-it leaves complete HTML blocks opaque. Apply the same delimiters
+// to their text while preserving attributes, comments and literal elements.
+const htmlParts = new RegExp('(' + HTML_TAG_RE.source.slice(1) + ')', 'g');
+md.renderer.rules.html_block = (tokens, i) => {
+  const html = tokens[i].content;
+  if (!html.includes('$')) return html;
+  let literal = '';
+  return html.split(htmlParts).map((part, index) => {
+    if (index % 2 === 1) {
+      const tag = part.match(/^<(\/?)(code|pre|script|style|svg|textarea)(?=[\s/>])/i);
+      if (tag && !part.endsWith('/>')) {
+        const name = tag[2].toLowerCase();
+        if (tag[1] && literal === name) literal = '';
+        else if (!tag[1] && !literal) literal = name;
+      }
+      return part;
+    }
+    if (literal) return part;
+    return mapMath(part, math => '<span class="math-' + (math.display ? 'display' : 'inline') +
+      '">' + math.body.replaceAll('<', '&lt;') + '</span>');
+  }).join('');
+};
 
 /**
  * @param {string} content
@@ -706,18 +677,12 @@ function escapeMathHtml(html) {
  */
 export function renderMarkdown(content) {
   let processed = preprocessCallouts(content);
-  processed = preprocessEmbeds(processed, new Set());
+  processed = preprocessEmbeds(processed);
   processed = preprocessWikilinks(processed);
   processed = preprocessFootnotes(processed);
   processed = preprocessTags(processed);
 
-  // Shield math from markdown-it's backslash-escape processing
-  const { text: shielded, mathBlocks } = shieldMath(processed);
-  let html = md.render(shielded);
-  html = unshieldMath(html, mathBlocks);
-  // Escape < / > inside math so DOMPurify won't strip them
-  html = escapeMathHtml(html);
-  return html;
+  return md.render(processed);
 }
 
 /**
