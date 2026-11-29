@@ -9,7 +9,7 @@ It is focused on fast reading of Obsidian-style notes, not note editing.
 - Wikilinks: `[[Page]]`, `[[Page|Alias]]`, `[[Page#Heading]]`, `[[#Heading]]`
 - Embeds: `![[note]]`, `![[note.md]]`, `![[image.png]]`
 - Local image resolution for both normal Markdown images and Obsidian image embeds
-- Vault-aware note and asset lookup, including auto-detection of the nearest `.obsidian` root
+- Relative links and embeds, with vault-wide note lookup when a folder is open
 - KaTeX math rendering for inline and block formulas
 - Mermaid diagram rendering
 - Callouts, footnotes, tags, task lists, tables, code highlighting
@@ -17,22 +17,12 @@ It is focused on fast reading of Obsidian-style notes, not note editing.
 - External editor integration
 - Optional browser-style tabs
 - Multi-window open
-- Show file in Explorer
 
 ## Vault Behavior
 
-When you open a file directly, Feathermark now attempts to detect the nearest vault root automatically:
+When you open a file directly, relative links and images resolve from the note's directory. Embedded notes can refer to files within that directory and its subdirectories.
 
-- If an ancestor directory contains `.obsidian`, that directory is treated as the vault root
-- Otherwise, the file's parent directory is used as the fallback root
-
-This is used for:
-
-- vault-wide wikilink resolution
-- embed resolution
-- local asset and image resolution
-
-If you manually choose a folder from the UI, that folder becomes the active vault root for the current window.
+Choose **Open Folder** to set the vault root for the current window. A wikilink such as `[[Page]]` looks for the note alongside the source file first, then at the vault root, then elsewhere in the vault. Links with an explicit path such as `[[research/Page]]` use that path. Nested embeds resolve relative to the note that contains them.
 
 ## Supported Syntax
 
@@ -54,21 +44,16 @@ If you manually choose a folder from the UI, that folder becomes the active vaul
 
 ## Build
 
-Requirements:
-
-- Node.js 18+
-- Rust 1.70+
-- Windows 10/11
+The Windows build has been verified with Node.js 24.16 and Rust 1.97 (MSVC toolchain). Run these commands from the `mdreader` directory.
 
 ```bash
-npm install
+npm ci
+npm test
+npm run test:smoke
 npm run check
-npm run build
+cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
 npm run tauri build
 ```
-
-Before running `npm run tauri build`, close any running `Feathermark` / `mdreader` process.
-The build script now checks for a running instance and stops early with a clear error message instead of failing later on a locked executable.
 
 ## Output
 
